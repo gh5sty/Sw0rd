@@ -16,10 +16,6 @@
 3. [Features](#-features)
 4. [Architecture](#-architecture)
 5. [How It Works](#-how-it-works)
-   - [Alternate Syscall Mechanism](#alternate-syscall-mechanism)
-   - [Hook Installation](#hook-installation)
-   - [Hook Execution](#hook-execution)
-   - [KTRAP_FRAME Manipulation](#ktrap_frame-manipulation)
 6. [Execution Flow](#-execution-flow)
 7. [File Structure](#-file-structure)
 8. [Build & Run](#-build--run)
@@ -33,12 +29,12 @@
 
 **Sw0rd** is a research kernel driver for Windows 10/11 x64 that:
 
-- Installs a **syscall hook without patching SSDT directly** — instead, it leverages the kernel's *Alternate Syscall* handler mechanism (`PspServiceDescriptorGroupTable`) to redirect selected syscalls to a driver-supplied handler.
-- **Targets `hello_world.exe`**: any thread created inside this process gets tagged with the `ALT_SYSCALL_BIT` in its `_KTHREAD`, and its `_EPROCESS.SyscallProviderDispatchContext.slot` is pointed at the driver's slot.
+- Installs a **syscall hook without patching the SSDT directly** — instead it leverages the kernel's *Alternate Syscall* handler mechanism (`PspServiceDescriptorGroupTable`) to redirect selected syscalls to a driver-supplied handler.
+- **Targets `hello_world.exe`**: any thread created inside this process gets tagged with the `ALT_SYSCALL_BIT` (`0x20`) in its `_KTHREAD`, and its `_EPROCESS.SyscallProviderDispatchContext.slot` is pointed at the driver's slot.
 - **Hooks `NtTraceEvent` (SSN `0x005e`)**: for `hello_world` callers, the alt-syscall handler modifies the return value directly via the `_KTRAP_FRAME` (`P3Home = 0xfa`).
 - Additionally provides **process manipulation primitives** (token elevation, PPL stripping, process-list unlinking) and a **notify-routine cleanup utility**.
 
-Because the hook is not applied by overwriting the `SSDT` itself, it is **not caught by PatchGuard's SSDT integrity check** — but it *is* blocked by **HVCI** (see [Known Limitations](#-known-limitations)).
+Because the hook is not applied by overwriting the SSDT itself, it is **not caught by PatchGuard's SSDT integrity check** — but it *is* blocked by **HVCI** (see [Known Limitations](#-known-limitations)).
 
 [↑ Table of Contents](#-table-of-contents)
 
@@ -46,9 +42,9 @@ Because the hook is not applied by overwriting the `SSDT` itself, it is **not ca
 
 ## ❓ What Is This?
 
-This project is an **educational, proof-of-concept implementation** based on the **Hells Hollow** technique (by 0xflux) — a novel SSDT hooking approach that abuses the *undocumented Alternate Syscall Handler* mechanism introduced in modern Windows kernels.
+This project is an **educational, proof-of-concept implementation** based on the **Hells Hollow** technique (by 0xflux) — a novel SSDT hooking approach that abuses the *undocumented Alternate Syscall Handler* mechanism present in modern Windows kernels.
 
-The classic SSDT hooking approach requires patching the SSDT (or the `_KTHREAD.ServiceTable` pointer), which is **immediately detected by PatchGuard**. The Hells Hollow technique avoids this by:
+Classic SSDT hooking requires patching the SSDT (or the `_KTHREAD.ServiceTable` pointer), which is **immediately detected by PatchGuard**. The Hells Hollow technique avoids this by:
 
 1. Registering a **new row** in `PspServiceDescriptorGroupTable` (slots `0..19` — this table is *not* checked by PatchGuard).
 2. Using the **`ALT_SYSCALL_BIT`** (`0x20`) in `_KTHREAD.DispatchHeader.DebugActive` to make the kernel take the alt-syscall path for selected threads.
@@ -84,89 +80,88 @@ The driver then receives every syscall from the targeted thread — allowing arg
 ## 🏗️ Architecture
 
 ### High-Level Architecture
-┌─────────────────────────────────────────────────────────────────┐
-│ USER MODE │
-│ │
-│ ┌──────────────────┐ │
-│ │ hello_world.exe │ │
-│ └────────┬─────────┘ │
-│ │ syscall (e.g. NtTraceEvent) │
-│ ▼ │
-│ ┌──────────────────┐ │
-│ │ ntdll.dll! │ │
-│ │ NtTraceEvent │ │
-│ └────────┬─────────┘ │
-└────────────┼────────────────────────────────────────────────────┘
-│ syscall instruction
-┌────────────▼────────────────────────────────────────────────────┐
-│ KERNEL MODE │
-│ │
-│ ┌──────────────────────────────┐ │
-│ │ kiSystemCall64 (ntoskrnl) │ │
-│ └──────────────┬───────────────┘ │
-│ │ │
-│ ├─► is ALT_SYSCALL_BIT set on _KTHREAD? │
-│ │ ├──► YES → use alt-syscall dispatch │
-│ │ └──► NO → normal SSDT path │
-│ │ │
-│ ▼ │
-│ ┌──────────────────────────────────┐ │
-│ │ PspServiceDescriptorGroupTable │ │
-│ │ row[0] → Sw0rd dispatch table │ ◄── written by driver │
-│ │ row[1..] → standard SSDT rows │ │
-│ └──────────────┬───────────────────┘ │
-│ │ │
-│ ▼ │
-│ ┌──────────────────────────────────┐ │
-│ │ Sw0rd.sys!syscall_handler │ │
-│ │ receives (fn, ssn, args, p3) │ │
-│ │ can manipulate _KTRAP_FRAME │ │
-│ └──────────────┬───────────────────┘ │
-│ │ │
-│ ▼ │
-│ ┌──────────────────────────────────┐ │
-│ │ Return value → P3Home → RAX │ │
-│ └──────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
++-------------------------------------------------------------+
+| USER MODE |
+| |
+| +------------------+ |
+| | hello_world.exe | |
+| +--------+---------+ |
+| | syscall (e.g. NtTraceEvent) |
+| v |
+| +------------------+ |
+| | ntdll.dll! | |
+| | NtTraceEvent | |
+| +--------+---------+ |
++------------|------------------------------------------------+
+| syscall instruction
++------------v------------------------------------------------+
+| KERNEL MODE |
+| |
+| +------------------------------+ |
+| | kiSystemCall64 (ntoskrnl) | |
+| +--------------+---------------+ |
+| | |
+| +--> is ALT_SYSCALL_BIT set on _KTHREAD? |
+| | YES --> alt-syscall dispatch |
+| | NO --> normal SSDT path |
+| v |
+| +----------------------------------+ |
+| | PspServiceDescriptorGroupTable | |
+| | row[0] --> Sw0rd dispatch tbl | <-- written by drv |
+| | row[1..] --> standard SSDT | |
+| +--------------+-------------------+ |
+| | |
+| v |
+| +----------------------------------+ |
+| | Sw0rd.sys!syscall_handler | |
+| | receives (fn, ssn, args, p3) | |
+| | can manipulate _KTRAP_FRAME | |
+| +--------------+-------------------+ |
+| | |
+| v |
+| +----------------------------------+ |
+| | Return value --> P3Home --> RAX | |
+| +----------------------------------+ |
++-------------------------------------------------------------+
 
 text
 
 ### Component Architecture
-┌──────────────────────────────────────────────────────────────────┐
-│ Sw0rd.sys │
-├──────────────────────────────────────────────────────────────────┤
-│ │
-│ ┌─────────────┐ ┌──────────────────┐ ┌──────────────────┐ │
-│ │ lib.rs │──►│ alt_syscalls.rs │◄──│ thread.rs │ │
-│ │ │ │ │ │ │ │
-│ │ DriverEntry │ │ AltSyscalls │ │ thread_callback │ │
-│ │ DriverUnload│ │ ├ init_for_sys │ │ └ on new thread │ │
-│ │ │ │ ├ syscall_hndlr │ │ (tag w/ bit) │ │
-│ └─────────────┘ │ └ uninstall │ └──────────────────┘ │
-│ └────────┬─────────┘ │
-│ │ uses │
-│ ┌─────────────┐ │ │
-│ │ offsets.rs │────────────┤ │
-│ │ │ │ │
-│ │ build-specific offsets │ │
-│ │ (fallback: scan) │ │
-│ └─────────────┘ │ │
-│ ▼ │
-│ ┌──────────────────────────────────────────────────────────┐ │
-│ │ utils.rs │ │
-│ │ ├ get_module_base_and_sz │ │
-│ │ ├ scan_module_for_byte_pattern │ │
-│ │ ├ write_readonly (MDL-based write primitive) │ │
-│ │ └ thread_to_process_name │ │
-│ └──────────────────────────────────────────────────────────┘ │
-│ │
-│ ┌───────────────────────┐ ┌────────────────────────────────┐ │
-│ │ process_manipulation │ │ callback_manipulation │ │
-│ │ ├ elevate (token) │ │ └ remove_process_callbacks │ │
-│ │ ├ remove_ppl │ │ (invoked on unload) │ │
-│ │ └ hide_process │ └────────────────────────────────┘ │
-│ └───────────────────────┘ │
-└──────────────────────────────────────────────────────────────────┘
++---------------------------------------------------------------+
+| Sw0rd.sys |
++---------------------------------------------------------------+
+| |
+| +-------------+ +------------------+ +------------------+|
+| | lib.rs |-->| alt_syscalls.rs |<--| thread.rs ||
+| | | | | | ||
+| | DriverEntry | | AltSyscalls | | thread_callback ||
+| | DriverUnload| | - init_for_sys | | - on new thread ||
+| +-------------+ | - syscall_hndlr | | (tag w/ bit) ||
+| | - uninstall | +------------------+|
+| +--------+---------+ |
+| | uses |
+| +-------------+ | |
+| | offsets.rs |------------+ |
+| | | |
+| | build offsets |
+| | (fallback: scan) |
+| +-------------+ | |
+| v |
+| +----------------------------------------------------------+ |
+| | utils.rs | |
+| | - get_module_base_and_sz | |
+| | - scan_module_for_byte_pattern | |
+| | - write_readonly (MDL-based write primitive) | |
+| | - thread_to_process_name | |
+| +----------------------------------------------------------+ |
+| |
+| +-----------------------+ +------------------------------+ |
+| | process_manipulation | | callback_manipulation | |
+| | - elevate (token) | | - remove_process_callbacks | |
+| | - remove_ppl | | (invoked on unload) | |
+| | - hide_process | +------------------------------+ |
+| +-----------------------+ |
++---------------------------------------------------------------+
 
 text
 
@@ -176,135 +171,149 @@ text
 
 ## 🔬 How It Works
 
-### Alternate Syscall Mechanism
+This section explains the technique step by step.
 
-Windows 11 (and later Windows 10 builds) introduced an **Alternate Syscall Handler** path in `kiSystemCall64`. When a thread's `_KTHREAD.DispatchHeader.DebugActive` has bit `0x20` set, the kernel does **not** go through the SSDT — instead it consults:
+### 1. The Alternate Syscall Mechanism
 
-1. `_EPROCESS.SyscallProviderDispatchContext.slot` (a `u32` slot index, `0..19`)
-2. `PspServiceDescriptorGroupTable[slot]` (a `PspServiceDescriptorRow`)
-3. That row's `ssn_dispatch_table` (a driver-allocated descriptor table)
-4. The descriptor's upper 28 bits = **RVA** (relative to `driver_base`) of the handler inside the driver
+Modern Windows kernels (Windows 10 20H1+ and Windows 11) expose an **Alternate Syscall Handler** path inside `kiSystemCall64`. The kernel takes this path for a given thread when:
 
-The dispatcher then jumps to `driver_base + RVA` with the signature:
+- `_KTHREAD.DispatchHeader.DebugActive` has bit `0x20` (`ALT_SYSCALL_BIT`) set, **and**
+- `_EPROCESS.SyscallProviderDispatchContext.slot` points at a valid slot index (`0..19`).
+
+When those conditions hold, the kernel does **not** read the SSDT. Instead it:
+
+1. Reads `PspServiceDescriptorGroupTable[slot]` — a `PspServiceDescriptorRow`.
+2. Reads that row's `ssn_dispatch_table` — a driver-allocated `AltSyscallDispatchTable`.
+3. Reads `descriptors[ssn]` — a `u32` where the **upper 28 bits are an RVA** relative to `driver_base`, and the low bits are flags.
+4. Computes `driver_base + RVA` and calls it with the signature:
 
 ```c
 i32 syscall_handler(void *nt_function, u32 ssn, void *args_base, void *p3_home);
-Where p3_home is a pointer to _KTRAP_FRAME.P3Home — the slot the kernel will later load into RAX as the syscall return value.
+p3_home is a pointer to _KTRAP_FRAME.P3Home — the slot the kernel later loads into RAX as the syscall return value.
+
+Visualised:
 
 text
 _KTHREAD.DispatchHeader.DebugActive  bit 0x20 = 1
-       │
-       ▼
-Kernel sees ALT_SYSCALL_BIT ──► takes alt-syscall path
-       │
-       ▼
+       |
+       v
+kernel sees ALT_SYSCALL_BIT  --> takes alt-syscall path
+       |
+       v
 _EPROCESS.SyscallProviderDispatchContext.slot = SLOT_ID
-       │
-       ▼
+       |
+       v
 PspServiceDescriptorGroupTable[SLOT_ID].ssn_dispatch_table
-       │
-       ▼
+       |
+       v
 descriptors[ssn] = (RVA << 4) | flags
-       │
-       ▼
+       |
+       v
 Sw0rd.sys!syscall_handler(nt_function, ssn, args, p3_home)
-Hook Installation
-AltSyscalls::initialise_for_system performs:
+2. Hook Installation
+AltSyscalls::initialise_for_system performs the setup in five steps:
+
+Step A — Allocate the dispatch table
+
+The driver allocates an AltSyscallDispatchTable with SSN_COUNT = 0x500 descriptors. For every ssn in 0..0x500 it writes:
 
 text
-1. Allocate AltSyscallDispatchTable (SSN_COUNT = 0x500 descriptors)
-   │
-   ├─► For each ssn in 0..0x500:
-   │      descriptors[ssn] = (RVA(syscall_handler) << 4)
-   │                         | GENERIC_PATH_FLAGS
-   │                         | (NUM_QWORD_STACK_ARGS & 0xF)
-   │
-   ▼
-2. Leak the table (`Box::leak`) so it stays alive for driver lifetime
-   │
-   ▼
-3. Locate PspServiceDescriptorGroupTable in ntoskrnl
-   │      ├─► scan for a byte pattern (build-specific)
-   │      ├─► compute RIP-relative `lea rcx, [rip+disp]` at +0x77
-   │      └─► fallback: scan for any `lea rcx, [rip+disp]` → kernel data
-   │
-   ▼
-4. write_readonly(&rows[SLOT_ID], &new_row, sizeof(PspServiceDescriptorRow))
-   │      ├─► IoAllocateMdl on target page
-   │      ├─► MmBuildMdlForNonPagedPool
-   │      ├─► MmProtectMdlSystemAddress(PAGE_READWRITE)
-   │      ├─► MmMapLockedPagesSpecifyCache
-   │      ├─► ptr::copy_nonoverlapping
-   │      ├─► MmUnmapLockedPages + IoFreeMdl
-   │      └─► fallback: direct write (will fault on HVCI)
-   │
-   ▼
-5. walk_active_processes_and_set_bits(Enable, &["hello_world"])
-   │      ├─► ZwGetNextProcess → walk process list
-   │      ├─► ZwGetNextThread  → walk threads
-   │      ├─► if process name contains "hello_world":
-   │      │      ├─► set ALT_SYSCALL_BIT on _KTHREAD
-   │      │      └─► set _EPROCESS.SyscallProviderDispatchContext.slot
-   │      └─► ZwClose all opened handles
-   │
-   ▼
-6. set_thread_creation_callback()
-   └─► PsSetCreateThreadNotifyRoutine(thread_callback)
-          └─► for every *future* thread, tag if process is hello_world
-Hook Execution
-When hello_world makes a syscall:
+descriptors[ssn] = (RVA(syscall_handler) << 4)
+                 | GENERIC_PATH_FLAGS
+                 | (NUM_QWORD_STACK_ARGS & 0xF)
+The table is Box::leak-ed so it lives for the driver's lifetime.
+
+Step B — Locate PspServiceDescriptorGroupTable
+
+The driver scans 
+ntoskrnl.exe
+ for a build-specific byte pattern, computes the RIP-relative lea rcx, [rip+disp] at fn_address + 0x77, and validates that the resulting address lies in kernel data. If that fails, it falls back to scan_table_reference, which scans for any lea rcx
+, [rip+disp]
+ whose target is kernel data.
+
+Step C — Write the new row
+
+The driver writes a new PspServiceDescriptorRow into rows[SLOT_ID] via write_readonly, which:
+
+Allocates an MDL for the target page (IoAllocateMdl)
+
+Builds it (MmBuildMdlForNonPagedPool)
+
+Changes its protection (MmProtectMdlSystemAddress(PAGE_READWRITE))
+
+Maps it into kernel space (MmMapLockedPagesSpecifyCache)
+
+Copies the new row (ptr::copy_nonoverlapping)
+
+Unmaps and frees the MDL
+
+If the MDL path fails, the driver falls back to a direct write — which will fault on HVCI-enabled systems (see Known Limitations).
+
+Step D — Tag existing hello_world threads
+
+walk_active_processes_and_set_bits walks the process list via ZwGetNextProcess / ZwGetNextThread. For every thread whose owning process name contains "hello_world", it:
+
+Sets ALT_SYSCALL_BIT on _KTHREAD.DispatchHeader.DebugActive
+
+Sets _EPROCESS.SyscallProviderDispatchContext.slot = SLOT_ID
+
+Step E — Register a thread-creation notify routine
+
+PsSetCreateThreadNotifyRoutine(thread_callback) is registered so that any future thread created in a hello_world process is tagged the same way.
+
+3. Hook Execution
+When a hello_world thread makes a syscall:
 
 text
-ntdll!NtTraceEvent → syscall instruction
-       │
-       ▼
+ntdll!NtTraceEvent --> syscall instruction
+       |
+       v
 kiSystemCall64
-       │  reads _KTHREAD (gs:[0x188])
-       │  sees DebugActive & 0x20 != 0
-       ▼
-Alt-syscall dispatcher
-       │  reads _EPROCESS.SyscallProviderDispatchContext.slot
-       │  reads PspServiceDescriptorGroupTable[slot].ssn_dispatch_table
-       │  reads descriptors[ssn]  (ssn = 0x005e for NtTraceEvent)
-       ▼
+       |  reads _KTHREAD via gs:[0x188]
+       |  sees DebugActive & 0x20 != 0
+       v
+alt-syscall dispatcher
+       |  reads _EPROCESS.SyscallProviderDispatchContext.slot
+       |  reads PspServiceDescriptorGroupTable[slot].ssn_dispatch_table
+       |  reads descriptors[ssn]   (ssn = 0x005e for NtTraceEvent)
+       v
 Sw0rd!syscall_handler(fn, ssn=0x005e, args_base, p3_home)
-       │
-       ├─► ssn == 0x005e → hells_hollow_poc()
-       │      ├─► process name via gs:[0x188] → IoThreadToProcess
-       │      ├─► contains "hello_world"?
-       │      │      ├─► YES:
-       │      │      │     _KTHREAD + 0x90 → _KTRAP_FRAME*
-       │      │      │     _KTRAP_FRAME.P3Home = 0xfa
-       │      │      │     return 0   (handled)
-       │      │      └─► NO:
-       │      │            return 1   (pass-through)
-       │      └─► if other ssn: return 1
-       │
-       ▼
-Dispatcher copies P3Home → RAX and returns to user mode
-KTRAP_FRAME Manipulation
-_KTRAP_FRAME layout (relevant prefix):
+       |
+       |  match ssn:
+       |    0x005e --> hells_hollow_poc()
+       |      - resolve process name via gs:[0x188] -> IoThreadToProcess
+       |      - if contains "hello_world":
+       |          _KTHREAD + 0x90 -> _KTRAP_FRAME*
+       |          _KTRAP_FRAME.P3Home = 0xfa
+       |          return 0   (handled)
+       |      - else: return 1  (pass-through)
+       |    _  --> return 1
+       v
+dispatcher copies P3Home --> RAX and returns to user mode
+4. _KTRAP_FRAME Manipulation
+The relevant prefix of _KTRAP_FRAME:
+
+Offset	Field
+0x00	P1Home
+0x08	P2Home
+0x10	P3Home ← overwritten with 0xfa
+0x18	P4Home
+0x20	P5Home
+0x28	P6Home
+0x30	Rax
+...	...
+The pointer to this frame is found via a fixed offset from _KTHREAD:
 
 text
-_KTRAP_FRAME
-┌────────────────────────┬────────┐
-│ Field                  │ Offset │
-├────────────────────────┼────────┤
-│ P1Home                 │ 0x00   │
-│ P2Home                 │ 0x08   │
-│ P3Home  ◄──────────────│ 0x10   │  ← overwritten with 0xfa
-│ P4Home                 │ 0x18   │
-│ P5Home                 │ 0x20   │
-│ P6Home                 │ 0x28   │
-│ Rax                    │ 0x30   │
-│ ...                    │ ...    │
-└────────────────────────┴────────┘
-The pointer to this frame is found via:
+_KTHREAD + 0x90  -->  *mut _KTRAP_FRAME
+In alt_syscalls.rs this is expressed as:
 
-text
-_KTHREAD + 0x90  →  *mut _KTRAP_FRAME
-(accessed in alt_syscalls.rs via KThreadLocalDef { junk: [u8; 0x90], k_trap_ptr: *mut KTRAP_FRAME }).
-
+rust
+#[repr(C)]
+struct KThreadLocalDef {
+    junk: [u8; 0x90],
+    k_trap_ptr: *mut KTRAP_FRAME,
+}
 Setting P3Home = 0xfa causes the dispatcher trampoline to load RAX = 0xfa on return to user mode — effectively making NtTraceEvent return 250 for hello_world callers without touching the SSDT.
 
 ↑ Table of Contents
@@ -312,43 +321,41 @@ Setting P3Home = 0xfa causes the dispatcher trampoline to load RAX = 0xfa on ret
 🔁 Execution Flow
 text
 DriverEntry(driver, registry_path)
-   │
-   ├─► initialise_driver(driver, registry_path)
-   │      ├─► duplicate registry path (RtlDuplicateUnicodeString)
-   │      ├─► register IRP_MJ_CREATE / IRP_MJ_CLOSE handlers
-   │      └─► register DriverUnload
-   │
-   ├─► offsets::initialize()
-   │      ├─► RtlGetVersion → read build number
-   │      ├─► match build → hardcoded offsets
-   │      └─► fallback: scan PsGetProcessId / PsReferencePrimaryToken /
-   │                     PsGetProcessImageFileName / PsIsProtectedProcess
-   │
-   ├─► AltSyscalls::initialise_for_system(driver)
-   │      ├─► allocate & leak AltSyscallDispatchTable
-   │      ├─► fill descriptors with RVA of syscall_handler
-   │      ├─► locate PspServiceDescriptorGroupTable
-   │      │      ├─► byte-pattern scan (ntoskrnl)
-   │      │      └─► fallback: lea rcx, [rip+disp] scan
-   │      ├─► write_readonly(row[0], new_row)
-   │      └─► walk_active_processes_and_set_bits("hello_world")
-   │
-   └─► set_thread_creation_callback()
-          └─► PsSetCreateThreadNotifyRoutine(thread_callback)
-                 └─► tags every new hello_world thread with ALT_SYSCALL_BIT
+   |
+   +--> initialise_driver(driver, registry_path)
+   |       - duplicate registry path (RtlDuplicateUnicodeString)
+   |       - register IRP_MJ_CREATE / IRP_MJ_CLOSE handlers
+   |       - register DriverUnload
+   |
+   +--> offsets::initialize()
+   |       - RtlGetVersion -> read build number
+   |       - match build -> hardcoded offsets
+   |       - fallback: scan PsGetProcessId / PsReferencePrimaryToken /
+   |                   PsGetProcessImageFileName / PsIsProtectedProcess
+   |
+   +--> AltSyscalls::initialise_for_system(driver)
+   |       - allocate & leak AltSyscallDispatchTable
+   |       - fill descriptors with RVA of syscall_handler
+   |       - locate PspServiceDescriptorGroupTable
+   |       - write_readonly(row[0], new_row)
+   |       - walk_active_processes_and_set_bits("hello_world")
+   |
+   +--> set_thread_creation_callback()
+           - PsSetCreateThreadNotifyRoutine(thread_callback)
+           - tags every new hello_world thread with ALT_SYSCALL_BIT
 
 DriverUnload(driver)
-   │
-   ├─► AltSyscalls::uninstall()
-   │      └─► clear ALT_SYSCALL_BIT on all hello_world threads
-   │
-   ├─► PsRemoveCreateThreadNotifyRoutine(thread_callback)
-   │
-   ├─► remove_process_callbacks(driver_start, driver_end)
-   │      ├─► scan PsSetCreateProcessNotifyRoutineEx for lea rcx, [rip+disp]
-   │      └─► zero out any slot whose &!0xF lies in [start, end)
-   │
-   └─► free duplicated registry path
+   |
+   +--> AltSyscalls::uninstall()
+   |       - clear ALT_SYSCALL_BIT on all hello_world threads
+   |
+   +--> PsRemoveCreateThreadNotifyRoutine(thread_callback)
+   |
+   +--> remove_process_callbacks(driver_start, driver_end)
+   |       - scan PsSetCreateProcessNotifyRoutineEx for lea rcx, [rip+disp]
+   |       - zero out any slot whose &!0xF lies in [start, end)
+   |
+   +--> free duplicated registry path
 ↑ Table of Contents
 
 📂 File Structure
@@ -356,8 +363,8 @@ text
 Sw0rd/
 ├── Cargo.toml                  # crate: Sw0rd (cdylib, WDM driver)
 ├── build.rs                    # wdk_build::configure_wdk_binary_build()
-├── Makefile.toml               # cargo make → cargo build
-├── sc.ps1                      # build helper + .dll → .sys rename
+├── Makefile.toml               # cargo make -> cargo build
+├── sc.ps1                      # build helper + .dll -> .sys rename
 └── src/
     ├── lib.rs                  # DriverEntry / DriverUnload / IRP handlers
     ├── alt_syscalls.rs         # AltSyscall table + dispatch + handler
@@ -399,7 +406,7 @@ powershell
 The output driver is produced as:
 
 text
-target\debug\Sw0rd.dll   →   mnt\Sw0rd.sys
+target\debug\Sw0rd.dll   ->   mnt\Sw0rd.sys
 Load (test environment only)
 powershell
 sc.exe create Sw0rd type= kernel binPath= "C:\path\to\Sw0rd.sys"
@@ -425,9 +432,19 @@ Change these constants and rebuild to target a different process / syscall / ret
 ⚠️ Known Limitations
 Limitation	Impact	Mitigation
 HVCI blocks writes to PspServiceDescriptorGroupTable	Driver will fail to install the hook on HVCI-enabled systems; write_readonly returns error, fallback also fails	None currently — see References for HVCI-bypass research
-gs:[0x188] is a hardcoded _KTHREAD offset	Will break on builds where _KTHREAD layout changes	Replace with PsGetCurrentThread() or a build-discovered offset
-PspServiceDescriptorGroupTable scan pattern is build-specific	Byte pattern + +0x77 offset are tuned to a specific build	Fallback scan_table_reference handles some cases; more robust pattern matching needed
-SYSCALL_PROVIDER_CONTEXT_OFFSET = 0x7d0 is a fixed constant	Wrong value → silent memory corruption	Should be discovered per-build (currently fixed)
+gs:[0x188] is a hardcoded 
+_KTHREAD
+ offset	Will break on builds where _KTHREAD layout changes	Replace with PsGetCurrentThread() or a build-discovered offset
+PspServiceDescriptorGroup
+Table
+ scan pattern is build-specific	Byte pattern + 
++0x77
+ offset are tuned to a specific build	Fallback 
+scan_table_reference
+ handles some cases; more robust pattern matching needed
+SYSCALL_PROVIDER_CONTEXT_OFF
+SET = 0x7d0
+ is a fixed constant	Wrong value → silent memory corruption	Should be discovered per-build (currently fixed)
 _KTHREAD + 0x90 is a fixed offset	Same as above	Should be discovered per-build
 hide_process mutates the process list without an "unhide"	System instability if not undone	Add a corresponding "unhide" or avoid using it
 remove_process_callbacks heuristic is fragile	May zero out unrelated global data if the lea pattern matches the wrong target	Additional validation before zeroing is recommended
