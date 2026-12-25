@@ -1,3 +1,4 @@
+<img width="735" height="918" alt="WhatsApp Image 2026-12-25 at 21 29 35" src="https://github.com/user-attachments/assets/7cc8449a-12a6-411c-b2ea-60cf2b20c3fd" />
 # Sw0rd
 
 > A Windows kernel-mode driver demonstrating **PatchGuard-resistant SSDT hooking via the Alternate Syscall mechanism**, plus process manipulation primitives (token elevation, PPL removal, process hiding).
